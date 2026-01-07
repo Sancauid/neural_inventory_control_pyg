@@ -19,7 +19,7 @@ test_seeds :  # Seeds for test set
 sample_data_params:
   'split_by_period': False
 
-problem_params : 
+problem_params: 
   'n_stores': 10  # Tested values: 3, 5, 10, 20, 30, 50
   'n_warehouses': 2  # Multi-warehouse configuration
   'n_extra_echelons': 0

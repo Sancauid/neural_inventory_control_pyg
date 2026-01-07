@@ -1,7 +1,12 @@
 from shared_imports import *
 from quantile_forecaster import FullyConnectedForecaster
 import torch.nn.functional as F
+from torch_geometric.nn import MessagePassing
+from pyg_handling import InventoryGNNLayer
 import math
+import torch
+import torch_scatter
+from torch_scatter import scatter_sum
 
 class MyNeuralNetwork(nn.Module):
 
@@ -1491,6 +1496,127 @@ class GNN(MyNeuralNetwork):
         
         return allocated_outputs
 
+class GNNPolicyPyG(MyNeuralNetwork):
+
+    def __init__(self, args, scenario, device='cpu'):
+        super().__init__(args, device)
+        
+        self.gnn_layer = InventoryGNNLayer(
+            self.net['node_update'],
+            self.net['edge_update']
+        )
+        self.transshipment = args.get('transshipment', False)
+
+    def apply_graph_fel(self, desired_qty, edge_index, x):
+        """
+        x: Must be the RAW NODE FEATURES tensor [N, Features]
+        """
+        src, _ = edge_index
+        
+        # 1. Get Physical Inventory (Col 0)
+        inventory = x[src, 0]
+        
+        # 2. Identify Suppliers (Infinite Inventory)
+        # Check cols 6 (Holding) and 7 (Underage) are both 0
+        # This works because x is now Raw Data
+        is_supplier = (x[:, 6] == 0) & (x[:, 7] == 0) 
+        
+        # Create effective inventory vector (on Nodes)
+        node_effective_inv = x[:, 0].clone()
+        node_effective_inv[is_supplier] = 1e9
+        
+        # Map back to Edges
+        edge_source_inventory = node_effective_inv[src]
+        
+        # 3. Calculate Sum of Outgoing Requests
+        # Note: Using imported scatter_sum directly
+        total_outgoing = scatter_sum(desired_qty, src, dim=0, dim_size=x.size(0))
+        
+        # 4. Calculate Ratio
+        demand_per_edge = total_outgoing[src]
+        ratio = edge_source_inventory / (demand_per_edge + 1e-6)
+        
+        if not self.transshipment:
+            ratio = torch.clamp(ratio, max=1.0)
+            
+        return desired_qty * ratio
+
+    def forward(self, data):
+        # 1. Unpack Raw Data
+        raw_x = data.x  # Keep this safe! We need it for Physics (FEL)
+        edge_index = data.edge_index
+        edge_attr = data.edge_attr
+        
+        # 2. Create Embeddings (Hidden State)
+        # Use a new variable 'h' instead of overwriting 'x'
+        h = self.net['initial_node'](raw_x)
+        h_edge = self.net['initial_edge'](edge_attr)
+        
+        # 3. Message Passing (Operates on Hidden State)
+        h, h_edge = self.gnn_layer(h, edge_index, h_edge)
+        
+        # 4. Readout
+        logits = self.net['output'](h_edge).squeeze(-1)
+        
+        # 5. Activation
+        desired_qty = self.activation_functions['softplus'](logits)
+        
+        # 6. FEL (Pass RAW DATA 'raw_x', not embeddings 'h')
+        final_actions = self.apply_graph_fel(desired_qty, edge_index, raw_x)
+        
+        return self.reshape_actions_for_simulator(final_actions, data)
+
+    def reshape_actions_for_simulator(self, flat_actions, data):
+        # We need to map edges back to [Batch, Store, Warehouse]
+        # This requires knowing which edge connects to which Store/Warehouse pair.
+        
+        # 1. Recover Batch Size and Counts from data
+        batch_size = data.num_graphs
+        num_stores = self.scenario.problem_params['n_stores']
+        num_warehouses = self.scenario.problem_params['n_warehouses']
+        
+        # 2. Identify Edge Types (Indices)
+        # Calculating offsets per graph
+        edges_per_graph = flat_actions.shape[0] // batch_size
+        
+        actions_per_graph = flat_actions.view(batch_size, edges_per_graph)
+        
+        wh_start = 0
+        wh_end = num_warehouses
+        
+        st_start = wh_end
+        adj = self.scenario.problem_params['warehouse_store_adjacency']
+        num_store_edges = sum(sum(row) for row in adj)
+        st_end = st_start + num_store_edges
+        
+        # A. Warehouse Actions (Supplier -> WH)
+        wh_actions = actions_per_graph[:, wh_start:wh_end].unsqueeze(-1)
+        
+        # B. Store Actions (WH -> Store)
+        store_actions = torch.zeros(batch_size, num_stores, num_warehouses, device=flat_actions.device)
+        
+        edge_cursor = 0
+        sparse_vals = actions_per_graph[:, st_start:st_end]
+        
+        for w_idx, row in enumerate(adj):
+            for s_idx, connected in enumerate(row):
+                if connected:
+                    store_actions[:, s_idx, w_idx] = sparse_vals[:, edge_cursor]
+                    edge_cursor += 1
+                    
+        return {
+            'stores': store_actions,
+            'warehouses': wh_actions
+        }
+
+    def message_passing_step(self):
+        pass
+    
+    def _generate_outputs_from_edges(self):
+        pass
+
+    def _apply_proportional_allocation_to_graph(self):
+        pass
 
 class NeuralNetworkCreator:
     """
@@ -1532,6 +1658,7 @@ class NeuralNetworkCreator:
             'returns_nv': ReturnsNV,
             'just_in_time': JustInTime,
             'gnn': GNN,
+            'gnn_pyg': GNNPolicyPyG,
             }
         return architectures[name]
     
@@ -1555,7 +1682,7 @@ class NeuralNetworkCreator:
                 nn_params_copy['output_sizes'][key] = self.set_default_output_size(key, scenario.problem_params)
 
         # Special handling for architectures that need scenario
-        if nn_params_copy['name'] in ['gnn', 'vanilla_warehouse', 'just_in_time', 'data_driven']:
+        if nn_params_copy['name'] in ['gnn', 'gnn_pyg', 'vanilla_warehouse', 'just_in_time', 'data_driven']:
             model = self.get_architecture(nn_params_copy['name'])(
                 nn_params_copy,
                 scenario,

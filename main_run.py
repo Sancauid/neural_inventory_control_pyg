@@ -1,6 +1,8 @@
 import yaml
 import pandas as pd
 from trainer import *
+from pyg_handling import GraphWrapper
+from torch_geometric.loader import DataLoader as GeoDataLoader
 import sys
 
 # Check if command-line arguments for setting and hyperparameter filenames are provided (which corresponds to third and fourth parameters)
@@ -99,9 +101,18 @@ else:
     test_dataset = dataset_creator.create_datasets(scenario, split=False)
 
 train_loader = DataLoader(train_dataset, batch_size=params_by_dataset['train']['batch_size'], shuffle=True)
+train_graph_dataset = GraphWrapper(train_dataset, problem_params['warehouse_store_adjacency'])
+train_loader_pyg = GeoDataLoader(train_graph_dataset, batch_size=params_by_dataset['train']['batch_size'], shuffle=True)
+
 dev_loader = DataLoader(dev_dataset, batch_size=params_by_dataset['dev']['batch_size'], shuffle=False)
+dev_graph_dataset = GraphWrapper(dev_dataset, problem_params['warehouse_store_adjacency'])
+dev_loader_pyg = GeoDataLoader(dev_graph_dataset, batch_size=params_by_dataset['dev']['batch_size'], shuffle=False)
+
 test_loader = DataLoader(test_dataset, batch_size=params_by_dataset['test']['batch_size'], shuffle=False)
-data_loaders = {'train': train_loader, 'dev': dev_loader, 'test': test_loader}
+test_graph_dataset = GraphWrapper(test_dataset, problem_params['warehouse_store_adjacency'])
+test_loader_pyg = GeoDataLoader(test_graph_dataset, batch_size=params_by_dataset['test']['batch_size'], shuffle=False)
+
+data_loaders = {'train': train_loader_pyg, 'dev': dev_loader_pyg, 'test': test_loader_pyg}
 
 neural_net_creator = NeuralNetworkCreator
 model = neural_net_creator().create_neural_network(scenario, nn_params, device=device)
